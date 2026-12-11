@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Teleprompter">
+<title>Teleprompter</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; font-family: -apple-system, system-ui, sans-serif; overflow: hidden; }
+  [hidden] { display: none !important; }
+  button { font: inherit; font-size: 18px; color: #fff; background: #26262a; border: 0; border-radius: 12px; padding: 12px 18px; min-height: 48px; touch-action: manipulation; }
+  button.main { background: #ffd60a; color: #000; font-weight: 700; }
+  .screen { position: fixed; inset: 0; display: flex; flex-direction: column; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  #edit { gap: 12px; padding: max(16px, env(safe-area-inset-top)) 16px 16px; }
+  textarea { flex: 1; width: 100%; resize: none; background: #141416; color: #fff; border: 1px solid #333; border-radius: 12px; padding: 16px; font: 20px/1.5 -apple-system, system-ui, sans-serif; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .status { color: #aaa; font-size: 16px; }
+  .status.ok { color: #30d158; }
+  #bar { padding: 8px; gap: 8px; justify-content: center; background: #0b0b0c; }
+  #scroll { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 0 6vw; }
+  #text { white-space: pre-wrap; overflow-wrap: break-word; line-height: 1.5; font-weight: 600; padding: 30vh 0 70vh; max-width: 1100px; margin: 0 auto; }
+  #guide { position: fixed; top: 35%; left: 0; width: 0; height: 0; border-block: 16px solid transparent; border-left: 24px solid #ffd60a; pointer-events: none; }
+  #wizard { background: rgba(0,0,0,.95); align-items: center; justify-content: center; text-align: center; gap: 24px; padding: 24px; z-index: 5; }
+  #wizard h2 { font-size: 30px; margin: 0; max-width: 700px; }
+</style>
+</head>
+<body>
+
+<section id="edit" class="screen">
+  <div class="row">
+    <button class="main" id="start">▶ Empezar</button>
+    <button id="calibrate">🎮 Configurar Joy-Con</button>
+    <span class="status" data-pad>Sin control. Empareja el Joy-Con y pulsa un botón.</span>
+  </div>
+  <textarea id="input" placeholder="Pega aquí tu guion…"></textarea>
+</section>
+
+<section id="read" class="screen" hidden>
+  <div class="row" id="bar">
+    <button id="back">✎ Texto</button>
+    <button id="top">⤒ Inicio</button>
+    <button id="smaller">A−</button>
+    <button id="bigger">A+</button>
+    <button id="slower">− Vel.</button>
+    <button class="main" id="play">▶ Auto</button>
+    <button id="faster">+ Vel.</button>
+    <span class="status" id="info"></span>
+    <span class="status" data-pad>Sin control</span>
+  </div>
+  <div id="scroll"><div id="text"></div></div>
+  <div id="guide"></div>
+</section>
+
+<section id="wizard" class="screen" hidden>
+  <h2 id="ask"></h2>
+  <div class="status" data-pad></div>
+  <div class="row">
+    <button id="skip">Saltar este</button>
+    <button id="cancel">Cerrar</button>
+  </div>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem('tp.' + k)) ?? d; } catch { return d; } };
+const save = (k, v) => { try { localStorage.setItem('tp.' + k, JSON.stringify(v)); } catch {} };
+
+const ACTIONS = [
+  ['down',   'Sostén el Joy-Con como lo vas a usar y mueve el STICK hacia ABAJO (bajar el texto)'],
+  ['up',     'Ahora mueve el STICK hacia ARRIBA (subir el texto)'],
+  ['bigger', 'Pulsa el botón de ARRIBA (letra más grande)'],
+  ['smaller','Pulsa el botón de ABAJO (letra más pequeña)'],
+  ['play',   'Opcional: pulsa un botón para avance automático, o toca "Saltar este"'],
+];
+// Joy-Con izquierdo, medido en Safari: el stick llega como botones 14 y 15.
+const DEFAULTS = {
+  down:    [{b:15}],
+  up:      [{b:14}],
+  bigger:  [{b:12}],
+  smaller: [{b:13}],
+  play:    [],
+};
+
+let map = load('map2', DEFAULTS);
+let size = load('size', 48);
+let speed = load('speed', 40);   // píxeles por segundo
+let auto = false, wake = null, pos = 0;
+
+const scroller = $('scroll');
+$('input').value = load('text', '');
+$('input').addEventListener('input', e => save('text', e.target.value));
+
+function render() {
+  $('text').style.fontSize = size + 'px';
+  $('info').textContent = `Letra ${size} · Vel. ${speed}`;
+  $('play').textContent = auto ? '❚❚ Pausa' : '▶ Auto';
+}
+async function keepAwake() {
+  try { wake = await navigator.wakeLock?.request('screen'); } catch {}
+}
+function show(id) {
+  $('edit').hidden = id !== 'edit';
+  $('read').hidden = id !== 'read';
+}
+function scrollTo_(y) {
+  pos = Math.max(0, Math.min(y, scroller.scrollHeight - scroller.clientHeight));
+  scroller.scrollTop = pos;
+}
+function resize(d) {
+  const max = scroller.scrollHeight - scroller.clientHeight;
+  const ratio = max > 0 ? scroller.scrollTop / max : 0;
+  size = Math.max(24, Math.min(120, size + d)); save('size', size); render();
+  scrollTo_(ratio * (scroller.scrollHeight - scroller.clientHeight));
+}
+function changeSpeed(d) { speed = Math.max(10, Math.min(200, speed + d)); save('speed', speed); render(); }
+function toggle() { auto = !auto; render(); }
+
+$('start').onclick = () => {
+  $('text').textContent = $('input').value.trim() || 'Pega tu guion en la pantalla anterior.';
+  $('input').blur(); auto = false; show('read'); render(); scrollTo_(0); keepAwake();
+};
+$('back').onclick = () => { auto = false; show('edit'); };
+$('top').onclick = () => scrollTo_(0);
+$('bigger').onclick = () => resize(4);
+$('smaller').onclick = () => resize(-4);
+$('faster').onclick = () => changeSpeed(5);
+$('slower').onclick = () => changeSpeed(-5);
+$('play').onclick = toggle;
+
+// Si se desliza con el dedo, seguimos desde donde quedó.
+scroller.addEventListener('scroll', () => { if (Math.abs(scroller.scrollTop - pos) > 2) pos = scroller.scrollTop; });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('read').hidden) keepAwake(); });
+
+// Teclado y punteros de presentación (respaldo si falla el Joy-Con).
+addEventListener('keydown', e => {
+  if ($('read').hidden) return;
+  const page = scroller.clientHeight * 0.25;
+  const k = e.key;
+  if (k === 'ArrowDown' || k === 'PageDown' || k === 'ArrowRight') scrollTo_(pos + page);
+  else if (k === 'ArrowUp' || k === 'PageUp' || k === 'ArrowLeft') scrollTo_(pos - page);
+  else if (k === ' ') toggle();
+  else return;
+  e.preventDefault();
+});
+
+// ---------- Control ----------
+const pads = () => [...(navigator.getGamepads?.() || [])].filter(Boolean);
+
+// Entradas activas ahora mismo: botones pulsados y ejes inclinados.
+// El reposo de cada eje se mide al conectar, porque algunos no descansan en 0.
+const rest = {};
+function active() {
+  const out = [];
+  for (const p of pads()) {
+    const r = rest[p.index] ??= [...p.axes];
+    p.buttons.forEach((b, i) => { if (b.pressed) out.push({b:i, v:1}); });
+    p.axes.forEach((x, i) => {
+      const d = x - (r[i] || 0);
+      if (Math.abs(d) > 0.3) out.push({a:i, s:Math.sign(d), v:Math.min(1, Math.abs(d))});
+    });
+  }
+  return out;
+}
+const same = (x, y) => x.b !== undefined ? x.b === y.b : (x.a === y.a && x.s === y.s);
+const value = (list, action) => Math.max(0, ...list.filter(i => (map[action] || []).some(m => same(m, i))).map(i => i.v));
+
+let step = -1, draft = null, waitRelease = false;
+function askStep() {
+  if (step >= ACTIONS.length) { map = draft; save('map2', map); closeWizard(); return; }
+  $('ask').textContent = `${step + 1} de ${ACTIONS.length}. ${ACTIONS[step][1]}`;
+  waitRelease = true;
+}
+function closeWizard() { step = -1; $('wizard').hidden = true; }
+$('calibrate').onclick = () => { for (const k in rest) delete rest[k]; draft = {}; step = 0; $('wizard').hidden = false; askStep(); };
+$('skip').onclick = () => { draft[ACTIONS[step][0]] = []; step++; askStep(); };
+$('cancel').onclick = closeWizard;
+
+let last = 0, prev = {}, label = '';
+function loop(t) {
+  const dt = Math.min(0.05, (t - last) / 1000); last = t;
+
+  const found = pads().length;
+  // Muestra lo que llega del control, para saber si responde.
+  const seen = active().map(i => i.b !== undefined ? `botón ${i.b}` : `eje ${i.a}${i.s > 0 ? '+' : '−'}`).join(', ');
+  const text = found ? 'Control conectado ✓' + (seen ? ' · ' + seen : '') : 'Sin control. Haz clic aquí y pulsa un botón del Joy-Con.';
+  if (text !== label) {
+    label = text;
+    document.querySelectorAll('[data-pad]').forEach(el => { el.textContent = text; el.classList.toggle('ok', !!found); });
+  }
+
+  const now = active();
+  if (step >= 0) {
+    if (waitRelease) { if (!now.length) waitRelease = false; }
+    else if (now.length) {
+      const i = now.find(x => x.b !== undefined) || now.sort((x, y) => y.v - x.v)[0];
+      const taken = Object.values(draft).flat().some(m => same(m, i));
+      if (!taken) { draft[ACTIONS[step][0]] = [i.b !== undefined ? {b:i.b} : {a:i.a, s:i.s}]; step++; askStep(); }
+    }
+  } else if (!$('read').hidden) {
+    const down = value(now, 'down'), up = value(now, 'up');
+    const move = (down - up) * size * 3 + (auto && !down && !up ? speed : 0);
+    if (move) scrollTo_(pos + move * dt);
+    const once = (a, fn) => { const on = value(now, a) > 0.5; if (on && !prev[a]) fn(); prev[a] = on; };
+    once('play', toggle);
+    once('bigger', () => resize(4));
+    once('smaller', () => resize(-4));
+  }
+  requestAnimationFrame(loop);
+}
+addEventListener('gamepaddisconnected', e => delete rest[e.gamepad.index]);
+requestAnimationFrame(loop);
+render();
+
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+</script>
+</body>
+</html>
